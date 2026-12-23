@@ -126,6 +126,12 @@ multi-user platform where **Camera, Sound and Continuity share one `Scene → Se
 with Neon Postgres, auth, rooms and sync. Everything described above still runs untouched; the
 evolution is strictly additive and phased.
 
+**Current work follows [docs/SPEC-boletim-de-set.md](docs/SPEC-boletim-de-set.md) as amended
+by ADR-044** — the owner's decisions at its top win over the spec text (keep Neon/Drizzle/Better
+Auth/polling, no RLS; per-field conflicts with user choice; plano tied to the day; integer take
+number + optional suffix; existing ID format; local boletins untouched; additive migrations
+only; pt-BR code). Work order A–F, one short branch per stage from `main`.
+
 **Read [docs/](docs/) before making architectural changes.** Start with
 [docs/plano-arquitetural-v2.md](docs/plano-arquitetural-v2.md) — **the decisions that are
 current** — then [docs/architecture/current-state.md](docs/architecture/current-state.md)
