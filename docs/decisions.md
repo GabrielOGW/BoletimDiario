@@ -1334,3 +1334,87 @@ criar nada antes. Produção, diária e equipe ficam para o futuro.
 
 **Fica para depois.** Backup em JSON dos boletins de Som e Continuidade (o de Câmera continua
 igual); levar um boletim local para uma diária da plataforma.
+
+---
+
+### ADR-044 · A spec do Boletim de Set entra pela arquitetura que existe
+
+`2026-12-23` · **Aceita** · decisão do proprietário sobre
+[`SPEC-boletim-de-set.md`](SPEC-boletim-de-set.md) · **mantém** ADR-018, ADR-020, ADR-038 e
+ADR-043
+
+**Contexto.** A spec do Boletim de Set descreve o produto (takes compartilhados entre Câmera, Som
+e Continuidade, offline, conferência, PDF/CSV, convidados) e propõe uma stack e um modelo
+próprios: Supabase com RLS e Realtime, "vence a última alteração", plano preso à cena, rótulo de
+take em texto, UUID v5, código em inglês. Quase todo o produto já existe na `main`, sobre outra
+base. A pergunta era: a spec substitui a arquitetura, ou entra por ela?
+
+**Decisão: entra por ela.** As oito decisões abaixo prevalecem sobre a spec, que foi anotada com
+**[→ D-n]** onde a contradiz.
+
+| #   | Decisão                                                                   | Por quê                                                                                                                                                                                         |
+| --- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D-1 | Neon + Drizzle + Better Auth + polling. Sem Supabase, sem RLS.            | ADR-038 continua valendo: o isolamento é feito no servidor (`production_id` em toda consulta, membresia antes de tudo) e passa a ser **provado por testes** de isolamento e de membro removido. |
+| D-2 | Conflito por campo com escolha do usuário.                                | ADR-018/020: em set, o último a sincronizar é quem estava com o pior sinal, não quem tem a informação certa.                                                                                    |
+| D-3 | Plano ligado à diária; exclusão lógica, agora com motivo e restauração.   | O plano remontado no dia seguinte é outro plano (luz, câmera, posição). A exclusão lógica já existe (ADR-015); falta o motivo e o caminho de volta na interface.                                |
+| D-4 | Número do take inteiro + sufixo opcional ("PU"), que entra na identidade. | O inteiro ordena e incrementa; o sufixo distingue o pickup do take normal sem virar texto livre.                                                                                                |
+| D-5 | Formato dos IDs mantido.                                                  | Trocar o hash mudaria o id de todo registro já gravado — e a idempotência da importação depende dele. Ver a análise abaixo.                                                                     |
+| D-6 | Boletins locais sem conta intactos.                                       | Estão em uso em set hoje (ADR-043).                                                                                                                                                             |
+| D-7 | `/producoes` e `/p/...` evoluem; só migrações aditivas.                   | Os dados do Neon são reais.                                                                                                                                                                     |
+| D-8 | Idioma do código mantido (pt-BR; tabelas em inglês, como já estão).       | Traduzir o código existente é risco sem ganho para quem usa.                                                                                                                                    |
+
+**Ordem de trabalho** (substitui as fases da spec): A — testes de banco num banco de teste
+separado, isolamento e membro removido; B — avaliação, sufixo, "Corrigir número", wild tracks;
+C — conferência, encerramento e reabertura sem perder alterações atrasadas; D — PDF numerado com
+cabeçalho repetido, CSV com BOM e proteção contra fórmulas; E — convidado sem conta e QR code
+(revisará ADR-025); F — piloto. Uma branch curta por etapa, a partir da `main`.
+
+#### D-5: quantos bits o id tem, e o risco de colisão
+
+`deriveId` concatena **quatro FNV-1a de 32 bits** com sementes diferentes, cada um com
+avalanche final: 128 bits gerados, dos quais **8 são sobrescritos** pelos campos de versão e
+variante do formato UUID — **120 bits efetivos**, _se_ as quatro palavras forem independentes.
+
+Isso foi medido, não suposto (`2026-12-23`): 1 000 000 de ids no formato real de take
+(`deriveId('take', setupId, n)`, 2 000 planos × 500 takes) deram
+
+| Medida                                       | Resultado                                         |
+| -------------------------------------------- | ------------------------------------------------- |
+| Colisões do id inteiro                       | 0                                                 |
+| Colisões só na 1ª palavra (32 bits)          | 102 (≈116 esperadas pelo paradoxo do aniversário) |
+| Dessas, quantas também colidem na 2ª palavra | 0                                                 |
+
+A 1ª palavra colide na taxa de um hash de 32 bits ideal, e nenhuma colisão se propaga: as
+palavras se comportam como independentes. Com 120 bits, a chance de existir **alguma** colisão
+entre _n_ ids é ≈ _n²_ / 2¹²¹: para um milhão de takes, ~4 × 10⁻²⁵; para um bilhão, ~4 × 10⁻¹⁹.
+É desprezível — e a colisão só importaria dentro da mesma tabela, porque cada tabela tem a sua
+chave primária.
+
+**O que o hash não é: criptográfico.** Alguém pode fabricar duas entradas com o mesmo id. Isso
+não é fronteira de segurança, e nunca foi: o cliente já escolhe ids livremente (ADR-012). O que
+impede um membro de tocar dado de outra produção é o servidor — `on conflict (id) do nothing` no
+CREATE e `production_id` reasserido no `where` de todo UPDATE. A etapa A acrescenta o teste disso:
+CREATE e UPDATE com o id de um registro de outra produção não podem alterar nada.
+
+#### D-5: zeros à esquerda sem mudar ids gravados — **proposta, a aprovar na etapa B**
+
+O número do take já é inteiro: "01" e "1" são o mesmo take hoje. O problema está nos rótulos de
+texto — número de cena ("012" × "12") e código de plano ("01" × "1").
+
+1. **Os ids já gravados não mudam.** `deriveId` continua recebendo o texto como sempre recebeu.
+2. **Canonicalizar na entrada.** Ao criar cena ou plano, o rótulo digitado passa por
+   `canonico()` — sem espaços nas pontas, maiúsculas, zeros à esquerda removidos da parte
+   numérica ("012a" → "12A") — _antes_ de derivar o id. Dois aparelhos sem rede digitando "012" e
+   "12" convergem para o mesmo id.
+3. **Procurar antes de criar.** Se já existir, no banco local, uma cena ou plano cujo rótulo
+   canonicalizado seja o mesmo (inclusive um gravado como "012" antes desta mudança), o app
+   **reusa o registro existente**, com o id que ele tem. Como o snapshot traz todas as cenas da
+   produção, isso funciona sem rede.
+4. **O que sobra vira alerta, não fusão silenciosa.** Um "012" antigo e um "12" novo criados em
+   aparelhos que nunca se viram podem coexistir no servidor (a chave única compara o texto cru).
+   A conferência da diária (etapa C) lista esses pares como divergência para o administrador
+   resolver — a spec pede exatamente isso para criação concorrente.
+
+O sufixo do take (D-4) segue a mesma regra: `trim` + maiúsculas, e entra na identidade só quando
+existe — `deriveId('take', setupId, '3')` continua igual para todo take sem sufixo, e o pickup é
+`deriveId('take', setupId, '3PU')`. Nenhum id existente muda.
